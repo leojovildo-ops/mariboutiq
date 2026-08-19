@@ -1,0 +1,35 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  @apply bg-cream-200 text-ink font-sans antialiased;
+}
+
+::selection {
+  background: rgba(217, 122, 93, 0.3);
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  @apply bg-cream-400 rounded-full;
+}
+
+::-webkit-scrollbar-track {
+  @apply bg-transparent;
+}
+
+@layer components {
+  .filter-select {
+    @apply rounded-md border border-cream-400 bg-cream-100 px-2.5 py-1.5 text-sm text-ink-muted outline-none focus:border-coral;
+  }
+}

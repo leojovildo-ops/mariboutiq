@@ -1,0 +1,234 @@
+// Mari Boutique Sync - schema do banco de dados
+// Roda em paralelo ao SISloja: fecha as duas lacunas da integração dele com a Nuvemshop
+// (baixa de estoque PDV -> site, e sincronização de fotos).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  OPERATOR
+}
+
+enum ImportType {
+  STOCK
+  PHOTOS
+}
+
+enum ImportStatus {
+  SUCCESS
+  PARTIAL
+  ERROR
+}
+
+enum SyncType {
+  STOCK
+  PHOTO
+}
+
+enum SyncScope {
+  SINGLE
+  BATCH
+  AUTO
+}
+
+enum SyncStatus {
+  SUCCESS
+  ERROR
+}
+
+enum AlertType {
+  STOCK_SYNC_FAILED
+  PHOTO_SYNC_FAILED
+}
+
+enum AlertStatus {
+  PENDING
+  APPROVED
+  DISMISSED
+  RESOLVED
+}
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  role         Role     @default(OPERATOR)
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  importBatches   ImportBatch[]
+  syncLogs        SyncLog[]
+  resolvedAlerts  Alert[]       @relation("AlertResolvedBy")
+
+  @@map("users")
+}
+
+/// Cada importação de planilha (estoque ou fotos) gera um lote.
+/// Camada desacoplada: hoje só existe o importador CSV/Excel, mas o
+/// "source" abaixo permite plugar depois um importador via API do SISloja
+/// sem mudar o restante do sistema (ver src/lib/import).
+model ImportBatch {
+  id           String       @id @default(cuid())
+  type         ImportType
+  source       String       @default("MANUAL_FILE") // MANUAL_FILE | SISLOJA_API (futuro)
+  fileName     String?
+  rowCount     Int          @default(0)
+  successCount Int          @default(0)
+  errorCount   Int          @default(0)
+  status       ImportStatus @default(SUCCESS)
+  errorDetail  String?
+  importedById String
+  importedBy   User         @relation(fields: [importedById], references: [id])
+  createdAt    DateTime     @default(now())
+
+  @@map("import_batches")
+}
+
+/// Estado atual do estoque físico (SISloja), por SKU.
+/// Atualizado a cada importação; representa a "foto" mais recente do físico.
+model PhysicalStockItem {
+  id             String   @id @default(cuid())
+  sku            String   @unique
+  productName    String
+  quantity       Int
+  category       String?
+  classification String?
+  color          String?
+  size           String?
+  lastImportId   String?
+  updatedAt      DateTime @updatedAt
+  createdAt      DateTime @default(now())
+
+  @@map("physical_stock_items")
+}
+
+/// Estado atual das fotos do estoque físico, por SKU (URL ou caminho de arquivo importado).
+model PhysicalPhotoItem {
+  id             String    @id @default(cuid())
+  sku            String    @unique
+  photoUrl       String
+  photoUpdatedAt DateTime  @default(now())
+  /// Preenchido quando a foto foi enviada com sucesso para a Nuvemshop.
+  /// Se updatedAt > syncedAt (ou syncedAt nulo), a foto está pendente/desatualizada no site.
+  syncedAt       DateTime?
+  lastImportId   String?
+  updatedAt      DateTime  @updatedAt
+  createdAt      DateTime  @default(now())
+
+  @@map("physical_photo_items")
+}
+
+/// Cache local dos produtos da Nuvemshop, sincronizado via API oficial.
+/// Só produtos com published=true, categoria e classificação preenchidas
+/// entram no fluxo de comparação de estoque/fotos (ver lib/nuvemshop/sync.ts).
+model NuvemshopProduct {
+  id                 String    @id @default(cuid())
+  nuvemshopProductId String    @unique
+  name               String
+  active             Boolean   @default(false)
+  category           String?
+  classification     String?
+  mainPhotoUrl       String?
+  mainPhotoUpdatedAt DateTime?
+  lastFetchedAt      DateTime  @default(now())
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  variants NuvemshopVariant[]
+
+  @@map("nuvemshop_products")
+}
+
+model NuvemshopVariant {
+  id                 String   @id @default(cuid())
+  nuvemshopVariantId String   @unique
+  sku                String?
+  stock              Int?
+  /// Texto completo da variação como a Nuvemshop retorna (ex: "G azul", "Preto / M").
+  /// Sempre preenchido quando o produto tem atributos de variação.
+  variantLabel       String?
+  /// Preenchidos só quando o produto separa os atributos "Cor" e "Tamanho"/"Talle"
+  /// de forma reconhecível (product.attributes com nomes distintos). Muitas lojas
+  /// (como esta) usam um único atributo livre — nesse caso ficam nulos e o
+  /// variantLabel acima é a fonte de exibição.
+  color              String?
+  size               String?
+  productId          String
+  product            NuvemshopProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+  lastFetchedAt      DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@index([sku])
+  @@map("nuvemshop_variants")
+}
+
+model SyncLog {
+  id          String     @id @default(cuid())
+  type        SyncType
+  scope       SyncScope
+  status      SyncStatus
+  sku         String?
+  productName String?
+  message     String
+  errorDetail String?
+  userId      String?
+  user        User?      @relation(fields: [userId], references: [id])
+  createdAt   DateTime   @default(now())
+
+  alerts Alert[]
+
+  @@index([createdAt])
+  @@map("sync_logs")
+}
+
+/// Itens que falharam na sincronização automática e aguardam aprovação
+/// de um Administrador antes de tentar novamente.
+model Alert {
+  id             String      @id @default(cuid())
+  type           AlertType
+  sku            String?
+  productName    String?
+  message        String
+  status         AlertStatus @default(PENDING)
+  syncLogId      String?
+  syncLog        SyncLog?    @relation(fields: [syncLogId], references: [id])
+  resolvedById   String?
+  resolvedBy     User?       @relation("AlertResolvedBy", fields: [resolvedById], references: [id])
+  resolvedAt     DateTime?
+  createdAt      DateTime    @default(now())
+
+  @@index([status])
+  @@map("alerts")
+}
+
+/// Credenciais de conexão com a Nuvemshop (OAuth2) - visível/editável só por Admin.
+model NuvemshopConnection {
+  id            String    @id @default(cuid())
+  storeId       String
+  storeName     String?
+  accessToken   String
+  scope         String?
+  connectedAt   DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@map("nuvemshop_connections")
+}
+
+/// Configuração de sincronização automática (frequência etc.).
+model SyncSettings {
+  id                       String   @id @default(cuid())
+  autoSyncEnabled          Boolean  @default(false)
+  autoSyncFrequencyMinutes Int      @default(60)
+  updatedAt                DateTime @updatedAt
+
+  @@map("sync_settings")
+}
